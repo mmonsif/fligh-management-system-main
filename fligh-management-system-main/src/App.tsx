@@ -10,7 +10,7 @@ import { calculateFlightStatus } from './utils/flightUtils';
 import { Navbar } from './components/Navbar';
 import { ManageFlightsView } from './components/FlightManagement/ManageFlightsView';
 import { BulkFlightsView } from './components/BulkFlights/BulkFlightsView';
-import { FlightStatisticsView } from './components/Statistics/FlightStatisticsView';
+import { FlightStatisticsReportsView } from './components/Statistics/FlightStatisticsReportsView';
 import { ManageAirlinesView } from './components/Airlines/ManageAirlinesView';
 import { ManageAgenciesView } from './components/Agencies/ManageAgenciesView';
 import { LoginPage } from './components/LoginPage';
@@ -837,7 +837,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'statistics' && <FlightStatisticsView flights={flights} />}
+        {activeTab === 'statistics' && <FlightStatisticsReportsView flights={flights} user={user} />}
 
         {activeTab === 'airlines' && (
           <ManageAirlinesView
