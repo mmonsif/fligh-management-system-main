@@ -36,12 +36,7 @@ interface MonthlyActual {
 
 const formatter = new Intl.NumberFormat('en-US');
 const dateFormatter = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
-const historicalYears = Object.keys(HISTORICAL_FLIGHTS_BY_YEAR).map(Number).sort((a, b) => a - b);
-const currentUtcYear = new Date().getUTCFullYear();
-const dashboardAsOf = new Date();
-const dashboardAsOfLabel = dateFormatter.format(dashboardAsOf);
-const dashboardYtdMonth = currentUtcYear === 2026 ? dashboardAsOf.getUTCMonth() : 11;
-const dashboardYtdDayFraction = dashboardAsOf.getUTCDate() / new Date(Date.UTC(currentUtcYear, dashboardAsOf.getUTCMonth() + 1, 0)).getUTCDate();
+const sourceHistoricalYears = Object.keys(HISTORICAL_FLIGHTS_BY_YEAR).map(Number).sort((a, b) => a - b);
 const LOCAL_FORECAST_NOTE = 'Forecasts are saved in this browser. Configure Supabase and run supabase/flight_forecasts.sql to share them across users.';
 
 const panelClass = 'glass-card rounded-2xl border border-slate-200 p-4 sm:p-5';
@@ -52,7 +47,7 @@ const annualTotal = (months: number[]) => months.reduce((total, count) => total 
 
 const compactTick = (value: number) => value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value);
 
-const getAppMonthlyActuals = (flights: Flight[]) => {
+const getAppMonthlyActuals = (flights: Flight[], dashboardAsOf: Date) => {
   const counts = new Map<string, { completed: number; records: number }>();
   const asOfEnd = Date.UTC(dashboardAsOf.getUTCFullYear(), dashboardAsOf.getUTCMonth(), dashboardAsOf.getUTCDate(), 23, 59, 59, 999);
   flights.forEach((flight) => {
@@ -68,33 +63,62 @@ const getAppMonthlyActuals = (flights: Flight[]) => {
 };
 
 export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardProps> = ({ flights, user }) => {
+  const [dashboardAsOf, setDashboardAsOf] = useState(() => new Date());
   const [savedForecasts, setSavedForecasts] = useState<SavedFlightForecast[]>([]);
   const [isLoadingForecasts, setIsLoadingForecasts] = useState(true);
   const [isSavingForecast, setIsSavingForecast] = useState(false);
   const [forecastError, setForecastError] = useState('');
-  const [selectedYear, setSelectedYear] = useState(2026);
-  const [profileYear, setProfileYear] = useState(2025);
-  const [forecastTargetYear, setForecastTargetYear] = useState(Math.max(2027, currentUtcYear + 1));
-  const [forecastBaseYear, setForecastBaseYear] = useState(2025);
+  const currentUtcYear = dashboardAsOf.getUTCFullYear();
+  const dashboardAsOfLabel = dateFormatter.format(dashboardAsOf);
+  const dashboardYtdMonth = dashboardAsOf.getUTCMonth();
+  const dashboardYtdDayFraction = dashboardAsOf.getUTCDate() / new Date(Date.UTC(currentUtcYear, dashboardYtdMonth + 1, 0)).getUTCDate();
+  const [selectedYear, setSelectedYear] = useState(currentUtcYear);
+  const [profileYear, setProfileYear] = useState(currentUtcYear - 1);
+  const [forecastTargetYear, setForecastTargetYear] = useState(currentUtcYear + 1);
+  const [forecastBaseYear, setForecastBaseYear] = useState(currentUtcYear - 1);
   const [growthStartYear, setGrowthStartYear] = useState(2019);
   const [draftMonthlyForecast, setDraftMonthlyForecast] = useState<number[]>([]);
   const [draftGrowthRate, setDraftGrowthRate] = useState<number | null>(null);
   const [saveMessage, setSaveMessage] = useState('');
 
   const canSaveForecast = user.role === 'admin';
-  const appMonthlyActuals = useMemo(() => getAppMonthlyActuals(flights), [flights]);
-  const annualHistory = useMemo(
-    () => historicalYears.map((year) => ({ year, total: annualTotal(HISTORICAL_FLIGHTS_BY_YEAR[year]) })),
-    []
-  );
-  const lastTenYearRows = useMemo(() => historicalYears
-    .filter((year) => year >= 2016 && year <= 2025)
-    .map((year) => {
-      const months = HISTORICAL_FLIGHTS_BY_YEAR[year];
-      const previousTotal = annualTotal(HISTORICAL_FLIGHTS_BY_YEAR[year - 1] ?? []);
-      const total = annualTotal(months);
-      return { year, months, total, change: total - previousTotal, growth: previousTotal > 0 ? (total - previousTotal) / previousTotal : null };
-    }), []);
+  const appMonthlyActuals = useMemo(() => getAppMonthlyActuals(flights, dashboardAsOf), [flights, dashboardAsOf]);
+  useEffect(() => {
+    const timer = window.setInterval(() => setDashboardAsOf(new Date()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const getActualForMonth = (year: number, monthIndex: number): MonthlyActual => {
+    const historicalMonths = HISTORICAL_FLIGHTS_BY_YEAR[year];
+    if (historicalMonths) return { flights: historicalMonths[monthIndex], source: 'Historical workbook', recordedRows: 0 };
+    if (year === 2026 && monthIndex < ACTUAL_FLIGHTS_2026_JAN_AUG.length) {
+      return { flights: ACTUAL_FLIGHTS_2026_JAN_AUG[monthIndex], source: 'Historical workbook', recordedRows: 0 };
+    }
+    const data = appMonthlyActuals.get(`${year}-${monthIndex + 1}`);
+    return data ? { flights: data.completed, source: 'Application records', recordedRows: data.records } : { flights: null, source: 'Not available', recordedRows: 0 };
+  };
+
+  const monthlyHistory = useMemo(() => {
+    const years = [...sourceHistoricalYears, ...(currentUtcYear >= 2026 ? [2026] : [])];
+    return Object.fromEntries(years.map((year) => [year, MONTH_LABELS.map((_, month) => getActualForMonth(year, month).flights)])) as Record<number, (number | null)[]>;
+  }, [currentUtcYear, appMonthlyActuals]);
+  const completeHistoryYears = Object.keys(monthlyHistory).map(Number).filter((year) => monthlyHistory[year].every((value) => value !== null));
+  const latestFullYear = Math.max(...completeHistoryYears.filter((year) => year < currentUtcYear));
+  const annualHistory = completeHistoryYears.map((year) => ({ year, total: annualTotal(monthlyHistory[year] as number[]) }));
+  const lastTenYearRows = completeHistoryYears.filter((year) => year <= latestFullYear).slice(-10).map((year) => {
+    const months = monthlyHistory[year] as number[];
+    const previous = monthlyHistory[year - 1];
+    const previousTotal = previous?.every((value) => value !== null) ? annualTotal(previous as number[]) : 0;
+    const total = annualTotal(months);
+    return { year, months, total, change: total - previousTotal, growth: previousTotal > 0 ? (total - previousTotal) / previousTotal : null };
+  });
+
+  useEffect(() => {
+    setSelectedYear(currentUtcYear);
+    setProfileYear(latestFullYear);
+    setForecastTargetYear(currentUtcYear + 1);
+    setForecastBaseYear(latestFullYear);
+  }, [currentUtcYear, latestFullYear]);
 
   useEffect(() => {
     let isMounted = true;
@@ -115,30 +139,25 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
     return () => { isMounted = false; };
   }, [user.sessionId]);
 
-  const forecastYears = useMemo(
-    () => [...new Set([2026, ...savedForecasts.map((forecast) => forecast.forecastYear)])].sort((a, b) => a - b),
-    [savedForecasts]
-  );
+  const forecastYears = [...new Set([currentUtcYear, ...(currentUtcYear === 2026 ? [2026] : []), ...savedForecasts.map((forecast) => forecast.forecastYear)])].sort((a, b) => a - b);
 
-  const getActualForMonth = (year: number, monthIndex: number): MonthlyActual => {
-    const historicalMonths = HISTORICAL_FLIGHTS_BY_YEAR[year];
-    if (historicalMonths) {
-      return { flights: historicalMonths[monthIndex], source: 'Historical workbook', recordedRows: 0 };
-    }
-    if (year === 2026 && monthIndex < ACTUAL_FLIGHTS_2026_JAN_AUG.length) {
-      return { flights: ACTUAL_FLIGHTS_2026_JAN_AUG[monthIndex], source: 'Historical workbook', recordedRows: 0 };
-    }
-
-    const data = appMonthlyActuals.get(`${year}-${monthIndex + 1}`);
-    return data
-      ? { flights: data.completed, source: 'Application records', recordedRows: data.records }
-      : { flights: null, source: 'Not available', recordedRows: 0 };
-  };
+  const generatedCurrentForecast = useMemo(() => {
+    const baseMonths = monthlyHistory[latestFullYear];
+    const priorCandidates = completeHistoryYears.filter((year) => year < latestFullYear);
+    const startYear = priorCandidates[Math.max(0, priorCandidates.length - 7)];
+    const startMonths = monthlyHistory[startYear];
+    if (!baseMonths?.every((value) => value !== null) || !startMonths?.every((value) => value !== null) || latestFullYear <= startYear) return null;
+    const growth = Math.pow(annualTotal(baseMonths as number[]) / annualTotal(startMonths as number[]), 1 / (latestFullYear - startYear)) - 1;
+    if (!Number.isFinite(growth) || growth <= -1) return null;
+    const scale = Math.pow(1 + growth, currentUtcYear - latestFullYear);
+    return (baseMonths as number[]).map((value) => Math.max(0, Math.round(value * scale)));
+  }, [monthlyHistory, completeHistoryYears, latestFullYear, currentUtcYear]);
 
   const forecastForSelectedYear = useMemo(() => {
     if (selectedYear === 2026) return FORECAST_FLIGHTS_2026;
+    if (selectedYear === currentUtcYear) return savedForecasts.find((forecast) => forecast.forecastYear === selectedYear)?.monthlyFlights ?? generatedCurrentForecast;
     return savedForecasts.find((forecast) => forecast.forecastYear === selectedYear)?.monthlyFlights ?? null;
-  }, [savedForecasts, selectedYear]);
+  }, [savedForecasts, selectedYear, currentUtcYear, generatedCurrentForecast]);
 
   const selectedYearMonthlyData = useMemo(() => MONTH_LABELS.map((month, index) => {
     const actual = getActualForMonth(selectedYear, index);
@@ -168,15 +187,18 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
     });
   }, [selectedYearMonthlyData]);
 
-  const ytd2026ActualMonths = Array.from({ length: dashboardYtdMonth + 1 }, (_, index) => getActualForMonth(2026, index));
-  const ytd2026KnownActualMonths = ytd2026ActualMonths.filter((month) => month.flights !== null);
-  const ytd2026ActualTotal = ytd2026KnownActualMonths.reduce((total, month) => total + (month.flights ?? 0), 0);
-  const ytd2026ForecastTotal = FORECAST_FLIGHTS_2026.slice(0, dashboardYtdMonth + 1).reduce((total, monthForecast, index) => {
-    const partialCurrentMonth = currentUtcYear === 2026 && index === dashboardYtdMonth;
+  const ytdActualMonths = Array.from({ length: dashboardYtdMonth + 1 }, (_, index) => getActualForMonth(currentUtcYear, index));
+  const ytdKnownActualMonths = ytdActualMonths.filter((month) => month.flights !== null);
+  const ytdActualTotal = ytdKnownActualMonths.reduce((total, month) => total + (month.flights ?? 0), 0);
+  const activeYearForecast = savedForecasts.find((forecast) => forecast.forecastYear === currentUtcYear)?.monthlyFlights
+    ?? (currentUtcYear === 2026 ? FORECAST_FLIGHTS_2026 : generatedCurrentForecast);
+  const ytdForecastTotal = (activeYearForecast ?? [])
+    .slice(0, dashboardYtdMonth + 1).reduce((total, monthForecast, index) => {
+    const partialCurrentMonth = index === dashboardYtdMonth;
     return total + monthForecast * (partialCurrentMonth ? dashboardYtdDayFraction : 1);
   }, 0);
-  const variance2026ThroughDate = ytd2026ActualTotal - ytd2026ForecastTotal;
-  const variance2026Rate = ytd2026ForecastTotal > 0 ? variance2026ThroughDate / ytd2026ForecastTotal : 0;
+  const varianceThroughDate = ytdActualTotal - ytdForecastTotal;
+  const varianceRate = ytdForecastTotal > 0 ? varianceThroughDate / ytdForecastTotal : 0;
   const contiguousActualMonths = selectedYearMonthlyData.slice(0, selectedYearMonthlyData.findIndex((month) => month.actual === null) < 0
     ? selectedYearMonthlyData.length
     : selectedYearMonthlyData.findIndex((month) => month.actual === null));
@@ -187,8 +209,8 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
   const selectedVarianceRate = forecastToDateTotal > 0 ? actualVariance / forecastToDateTotal : 0;
   const selectedActualThroughMonth = actualThroughCurrentData.at(-1)?.month;
 
-  const historicalProfile = HISTORICAL_FLIGHTS_BY_YEAR[profileYear] ?? [];
-  const profileData = MONTH_LABELS.map((month, index) => ({ month, flights: historicalProfile[index] ?? 0 }));
+  const historicalProfile = monthlyHistory[profileYear] ?? [];
+  const profileData = MONTH_LABELS.map((month, index) => ({ month, flights: historicalProfile[index] }));
 
   const changeDraftMonth = (index: number, rawValue: string) => {
     const parsed = rawValue === '' ? 0 : Number.parseInt(rawValue, 10);
@@ -199,9 +221,9 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
   };
 
   const generateForecast = () => {
-    const startMonths = HISTORICAL_FLIGHTS_BY_YEAR[growthStartYear];
-    const baseMonths = HISTORICAL_FLIGHTS_BY_YEAR[forecastBaseYear];
-    if (!startMonths || !baseMonths || growthStartYear >= forecastBaseYear) {
+    const startMonths = monthlyHistory[growthStartYear];
+    const baseMonths = monthlyHistory[forecastBaseYear];
+    if (!startMonths?.every((value) => value !== null) || !baseMonths?.every((value) => value !== null) || growthStartYear >= forecastBaseYear) {
       setForecastError('Choose a trend start year earlier than the base year.');
       return;
     }
@@ -257,8 +279,8 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
 
   const selectedForecastMeta = savedForecasts.find((forecast) => forecast.forecastYear === selectedYear);
   const defaultForecastValue = forecastForSelectedYear ? annualTotal(forecastForSelectedYear) : 0;
-  const historical2025Total = annualTotal(HISTORICAL_FLIGHTS_BY_YEAR[2025]);
-  const actualIndicator = variance2026ThroughDate >= 0
+  const latestFullTotal = annualTotal(monthlyHistory[latestFullYear] as number[]);
+  const actualIndicator = varianceThroughDate >= 0
     ? <ArrowUpRight className="h-4 w-4 text-emerald-600" />
     : <ArrowDownRight className="h-4 w-4 text-rose-600" />;
 
@@ -267,10 +289,10 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-black tracking-tight text-slate-900">Historical Flight Trends &amp; Forecasts</h2>
-          <p className="mt-1 text-xs text-slate-500">Historical monthly totals, 2026 plan tracking, and editable forecasts for future years.</p>
+          <p className="mt-1 text-xs text-slate-500">Historical monthly totals, {currentUtcYear} plan tracking, and editable forecasts for future years.</p>
         </div>
         <span className="rounded-full border border-sky-200 bg-sky-50 px-3 py-1 text-[11px] font-bold text-sky-800">
-          Historical source: 2005–2025 • Current-year tracking through {dashboardAsOfLabel} UTC
+          Historical source: 2005–{latestFullYear} • Current-year tracking through {dashboardAsOfLabel} UTC
         </span>
       </div>
 
@@ -286,19 +308,19 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div className={panelClass}>
           <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Latest full historical year</div>
-          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(historical2025Total)}</span><span className="text-xs text-slate-500">2025 actual</span></div>
+          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(latestFullTotal)}</span><span className="text-xs text-slate-500">{latestFullYear} actual</span></div>
         </div>
         <div className={panelClass}>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">2026 actual year to date</div>
-          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(ytd2026ActualTotal)}</span><span className="text-right text-[10px] text-slate-500">{ytd2026KnownActualMonths.length}/{dashboardYtdMonth + 1} months<br />through {dashboardAsOfLabel}</span></div>
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{currentUtcYear} actual year to date</div>
+          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(ytdActualTotal)}</span><span className="text-right text-[10px] text-slate-500">{ytdKnownActualMonths.length}/{dashboardYtdMonth + 1} months<br />through {dashboardAsOfLabel}</span></div>
         </div>
         <div className={panelClass}>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">2026 forecast year to date</div>
-          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(Math.round(ytd2026ForecastTotal))}</span><span className="text-xs text-slate-500">Through {dashboardAsOfLabel}</span></div>
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{currentUtcYear} forecast year to date</div>
+          <div className="mt-2 flex items-end justify-between"><span className="font-mono text-2xl font-black">{formatter.format(Math.round(ytdForecastTotal))}</span><span className="text-xs text-slate-500">Through {dashboardAsOfLabel}</span></div>
         </div>
         <div className={panelClass}>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">2026 YTD variance</div>
-          <div className="mt-2 flex items-end justify-between"><span className={`font-mono text-2xl font-black ${variance2026ThroughDate < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>{variance2026ThroughDate > 0 ? '+' : ''}{formatter.format(Math.round(variance2026ThroughDate))}</span><span className="flex items-center gap-1 text-xs text-slate-500">{actualIndicator}{(variance2026Rate * 100).toFixed(1)}%</span></div>
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{currentUtcYear} YTD variance</div>
+          <div className="mt-2 flex items-end justify-between"><span className={`font-mono text-2xl font-black ${varianceThroughDate < 0 ? 'text-rose-600' : 'text-emerald-700'}`}>{varianceThroughDate > 0 ? '+' : ''}{formatter.format(Math.round(varianceThroughDate))}</span><span className="flex items-center gap-1 text-xs text-slate-500">{actualIndicator}{(varianceRate * 100).toFixed(1)}%</span></div>
         </div>
       </div>
       <p className="-mt-2 text-[10px] text-slate-500">Actuals include recorded completed flights through the date shown. Months without application records are excluded; the current month’s forecast is prorated by calendar days elapsed.</p>
@@ -307,7 +329,7 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
         <section className={panelClass}>
           <div className="mb-4 flex items-start justify-between gap-3">
             <div><h3 className="flex items-center gap-2 text-sm font-black"><TrendingUp className="h-4 w-4 text-sky-600" /> Annual flight history</h3><p className="mt-1 text-[11px] text-slate-500">Full-year actuals from the selected monthly series.</p></div>
-            <span className="text-[10px] text-slate-400">2005–2025</span>
+            <span className="text-[10px] text-slate-400">2005–{latestFullYear}</span>
           </div>
           <div className="h-72 w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -327,7 +349,7 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
           <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
             <div><h3 className="flex items-center gap-2 text-sm font-black"><BarChart3 className="h-4 w-4 text-indigo-600" /> Monthly seasonality</h3><p className="mt-1 text-[11px] text-slate-500">Compare the distribution of movements across the year.</p></div>
             <select className={`${inputClass} w-28`} value={profileYear} onChange={(event) => setProfileYear(Number(event.target.value))} aria-label="Historical seasonality year">
-              {historicalYears.map((year) => <option key={year} value={year}>{year}</option>)}
+              {completeHistoryYears.map((year) => <option key={year} value={year}>{year}</option>)}
             </select>
           </div>
           <div className="h-72 w-full">
@@ -346,7 +368,7 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
 
       <section className={panelClass}>
         <div className="mb-4 flex flex-wrap items-end justify-between gap-2">
-          <div><h3 className="text-sm font-black">Last 10 full years: monthly comparison</h3><p className="mt-1 text-[11px] text-slate-500">Monthly flights, annual totals, and year-over-year change for 2016–2025.</p></div>
+          <div><h3 className="text-sm font-black">Last 10 full years: monthly comparison</h3><p className="mt-1 text-[11px] text-slate-500">Monthly flights, annual totals, and year-over-year change for {lastTenYearRows[0]?.year}–{lastTenYearRows.at(-1)?.year}.</p></div>
           <span className="text-[10px] text-slate-400">Source: approved historical monthly series</span>
         </div>
         <div className="overflow-x-auto rounded-xl border border-slate-200">
@@ -383,7 +405,7 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
         {forecastForSelectedYear ? (
           <>
             <div className="mb-4 flex flex-wrap gap-4 text-[11px] text-slate-600">
-              <span>Annual forecast: <strong className="font-mono text-slate-900">{formatter.format(defaultForecastValue)}</strong></span>
+            <span>Annual forecast: <strong className="font-mono text-slate-900">{formatter.format(defaultForecastValue)}</strong>{selectedYear === currentUtcYear && !selectedForecastMeta ? <span className="ml-1 text-slate-500">(historical trend estimate)</span> : null}</span>
               {selectedActualThroughMonth && <span>Actual through {selectedActualThroughMonth}: <strong className="font-mono text-slate-900">{formatter.format(actualToDateTotal)}</strong> ({actualVariance > 0 ? '+' : ''}{formatter.format(actualVariance)} / {(selectedVarianceRate * 100).toFixed(1)}% versus forecast)</span>}
               {selectedForecastMeta && <span>Method: {selectedForecastMeta.method}</span>}
               {selectedForecastMeta && <span>Updated by {selectedForecastMeta.updatedBy}</span>}
@@ -434,12 +456,12 @@ export const HistoricalForecastDashboard: React.FC<HistoricalForecastDashboardPr
           </label>
           <label className="space-y-1 text-[11px] font-semibold text-slate-600">Base year monthly pattern
             <select className={inputClass} value={forecastBaseYear} onChange={(event) => { const year = Number(event.target.value); setForecastBaseYear(year); if (growthStartYear >= year) setGrowthStartYear(year - 1); }}>
-              {historicalYears.filter((year) => year > 2005).map((year) => <option key={year} value={year}>{year}</option>)}
+              {completeHistoryYears.filter((year) => year > 2005).map((year) => <option key={year} value={year}>{year}</option>)}
             </select>
           </label>
           <label className="space-y-1 text-[11px] font-semibold text-slate-600">Growth trend starts in
             <select className={inputClass} value={growthStartYear} onChange={(event) => setGrowthStartYear(Number(event.target.value))}>
-              {historicalYears.filter((year) => year < forecastBaseYear).map((year) => <option key={year} value={year}>{year}</option>)}
+              {completeHistoryYears.filter((year) => year < forecastBaseYear).map((year) => <option key={year} value={year}>{year}</option>)}
             </select>
           </label>
           <div className="flex flex-col justify-end gap-2">
